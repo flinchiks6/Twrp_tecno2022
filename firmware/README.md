@@ -42,6 +42,43 @@ sha256sum novatek_ts_fw.bin
 
 Если `find` показал другой путь (например, `/odm/firmware/...`) — pull именно его.
 
+### Если `twrp mount vendor` падает с `Failed to mount '/vendor' (Invalid argument)`
+
+На KG5 Virtual A/B: активный слот после прошивки TWRP — `b`, а реальный
+раздел в `super` — `vendor_a` (снапшота `vendor_b` нет), поэтому mount по
+имени `vendor` (slotselect → `vendor_b`) может падать. Варианты:
+
+**Вариант 1 (проще) — снять файл из обычной Android.** Вернуться в стоковый слот:
+
+```bat
+adb reboot bootloader
+fastboot --set-active=a
+fastboot reboot
+```
+
+Дождаться загрузки Android, затем с ПК (команды по одной, не вставлять блоком
+в шелл телефона):
+
+```bash
+adb shell ls -l /vendor/firmware/novatek_ts_fw.bin
+adb pull /vendor/firmware/novatek_ts_fw.bin .
+```
+
+Если файла по этому пути нет — посмотреть `adb shell ls /vendor/firmware`
+и `adb shell ls /odm/firmware` и pull найденный файл.
+
+**Вариант 2 — не выходя из TWRP, смонтировать `vendor_a` вручную:**
+
+```bash
+adb shell "ls /dev/block/mapper"
+adb shell "mkdir -p /mnt/vendor_stock; mount -t ext4 -o ro /dev/block/mapper/vendor_a /mnt/vendor_stock; ls /mnt/vendor_stock/firmware"
+adb pull /mnt/vendor_stock/firmware/novatek_ts_fw.bin .
+```
+
+Команды в TWRP выполнять по одной через `adb shell "..."` с ПК: если вставить
+несколько команд подряд в открытый шелл телефона, `twrp` может съесть их как
+script file и команды исказятся.
+
 Альтернатива: скачать стоковую прошивку именно вашей версии KG5m
 (`KG5m-H6125C-...`), распаковать `super.img`, вытащить из него `vendor`
 и достать `firmware/novatek_ts_fw.bin` из vendor-образа — дольше, через телефон проще.
