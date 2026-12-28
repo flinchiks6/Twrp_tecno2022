@@ -1,0 +1,59 @@
+# Прошивка тачскрина Novatek (`novatek_ts_fw.bin`) для KG5m
+
+В этой папке должен лежать файл `novatek_ts_fw.bin`, снятый **со своего телефона**.
+Workflow сборки TWRP сам положит его в recovery-ramdisk
+(`recovery/root/vendor/firmware/novatek_ts_fw.bin` в дереве устройства).
+
+## Зачем он нужен
+
+Тачскрин бывает двух видов:
+
+* **FocalTech** (KG5/KG5h) — в дереве upstream уже лежит
+  `recovery/root/vendor/firmware/focaltech_ts_fw.bin`, тач работает из коробки;
+* **Novatek NVT-ts** (KG5m) — такого файла в дереве нет. Драйвер при входе
+  в recovery делает suspend/resume и на resume скачивает прошивку чипа:
+
+  ```
+  [NVT-ts] nvt_ts_resume ... update_firmware_request 311: filename is novatek_ts_fw.bin
+  NVT-ts spi2.0: Direct firmware load for novatek_ts_fw.bin failed with error -2
+  ```
+
+  Файла нет → прошивка не скачалась → сенсор не работает, хотя `getevent -lp`
+  показывает устройство `mtk-tpd` (`event2`, 720×1600) и в dmesg видно
+  `This is NVT touch IC`.
+
+Чужие `novatek_ts_fw.bin` с GitHub/форумов подставлять нельзя: в файле прошивка
+и конфигурация именно вашей панели, от другого устройства сенсор может не заработать.
+
+## Как снять файл со своего телефона
+
+Файл лежит в стоковой прошивке, обычно `/vendor/firmware/novatek_ts_fw.bin`.
+Его можно достать прямо из текущего TWRP — тач для этого не нужен, работает adb:
+
+```bash
+adb shell
+twrp mount vendor          # смонтировать раздел vendor (super) в /vendor
+find /vendor /odm /system -name "novatek_ts_fw.bin" 2>/dev/null
+exit
+adb pull /vendor/firmware/novatek_ts_fw.bin .
+ls -l novatek_ts_fw.bin
+sha256sum novatek_ts_fw.bin
+```
+
+Если `find` показал другой путь (например, `/odm/firmware/...`) — pull именно его.
+
+Альтернатива: скачать стоковую прошивку именно вашей версии KG5m
+(`KG5m-H6125C-...`), распаковать `super.img`, вытащить из него `vendor`
+и достать `firmware/novatek_ts_fw.bin` из vendor-образа — дольше, через телефон проще.
+
+## Что сделать с файлом
+
+1. Положить файл в эту папку как `firmware/novatek_ts_fw.bin` и закоммитить в репозиторий.
+2. Запустить сборку TWRP (workflow «TWRP: Tecno Spark Go 2022 (KG5)»).
+   В логе шага «Дерево устройства» должно появиться:
+   `Прошивка Novatek в ramdisk: ... (<размер> байт)` — и не должно быть
+   предупреждения про отсутствующий файл.
+3. Прошить новый образ как обычно (см. `docs/FLASHING.md`) и проверить тач.
+
+Если файл не положен, сборка всё равно проходит (воркфлоу пишет `::warning::`),
+но образ будет с мёртвым тачем на KG5m — для KG5/KG5h с FocalTech ничего не меняется.

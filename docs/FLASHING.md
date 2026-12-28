@@ -250,6 +250,7 @@ fastboot reboot
 | --- | --- |
 | Загрузка падает в recovery/цикл | `fastboot --set-active=a` и `fastboot reboot` |
 | «Your device has failed verification», не грузится | перепрошейте `vbmeta` с `--disable-verity --disable-verification` или стоковый `vbmeta` из бэкапа |
+| Не работает тач, экран работает (KG5m: `getevent` видит `mtk-tpd`, в dmesg `Direct firmware load for novatek_ts_fw.bin failed with error -2`) | в дереве upstream нет прошивки тача Novatek — снять `novatek_ts_fw.bin` со своего телефона (`adb pull` из смонтированного vendor), положить в `firmware/` репозитория и пересобрать — см. [firmware/README.md](../firmware/README.md) |
 | Не работает тач/экран в TWRP | kernel/DTB в дереве не от вашей прошивки — см. README (подложить свои и пересобрать) |
 | Не монтируется `/data` | введите PIN/ключ; если не помогает — Format Data (стирает данные) |
 | `remote: 'size too large'`, `skip copying ... avb footer (partition size: 33554432, image size: 67108864)` | образ больше раздела boot (32 МиБ). Старая сборка на 64 МиБ не прошьётся — пересоберите образ (workflow теперь ставит `BOARD_BOOTIMAGE_PARTITION_SIZE=33554432` и проверяет размер перед публикацией) |
