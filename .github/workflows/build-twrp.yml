@@ -232,6 +232,33 @@ jobs:
             echo "::warning::Нет $DEST/BoardConfig.mk — патч размера boot пропущен"
           fi
 
+          # Прошивка тачскрина Novatek для KG5m.
+          #
+          # В дереве upstream в recovery/root/vendor/firmware/ лежит только
+          # focaltech_ts_fw.bin (тач FocalTech — KG5/KG5h). На KG5m стоит
+          # Novatek (NVT-ts): драйвер поднимается (getevent показывает
+          # mtk-tpd), но при suspend/resume при входе в recovery делает
+          # request_firmware("novatek_ts_fw.bin"), файла нет — в dmesg
+          # "Direct firmware load for novatek_ts_fw.bin failed with error -2",
+          # прошивка чипа не скачивается и тач остаётся мёртв.
+          # Если файл лежит в репозитории (firmware/novatek_ts_fw.bin, снят
+          # со своего телефона — см. firmware/README.md), кладём его туда же,
+          # где лежит focaltech: ueventd ищет firmware в /vendor/firmware/.
+          NVT_FW_SRC="$GITHUB_WORKSPACE/firmware/novatek_ts_fw.bin"
+          NVT_FW_DEST="$DEST/recovery/root/vendor/firmware/novatek_ts_fw.bin"
+          if [ -f "$NVT_FW_SRC" ]; then
+            mkdir -p "$(dirname "$NVT_FW_DEST")"
+            cp "$NVT_FW_SRC" "$NVT_FW_DEST"
+            echo "novatek_ts_fw.bin скопирован из репозитория в дерево устройства"
+          fi
+          if [ -f "$NVT_FW_DEST" ]; then
+            echo "Прошивка Novatek в ramdisk: $NVT_FW_DEST ($(stat -c%s "$NVT_FW_DEST") байт)"
+            sha256sum "$NVT_FW_DEST" || true
+          else
+            echo "::warning::Нет novatek_ts_fw.bin (ни в firmware/, ни в дереве) — на KG5m с тачем Novatek сенсор в TWRP работать не будет (на KG5/KG5h с FocalTech тач работает без него). Как снять файл со своего телефона: firmware/README.md"
+          fi
+          ls -la "$DEST/recovery/root/vendor/firmware/" 2>/dev/null || true
+
       - name: Swap 12 ГБ
         uses: pierotofy/set-swap-space@master
         with:

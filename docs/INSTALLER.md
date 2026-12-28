@@ -190,8 +190,17 @@ python mtk.py rl stock_dump
 **Загрузчик заблокирован.** Включите «OEM unlocking» в настройках для разработчиков и
 выполните `fastboot flashing unlock` (данные будут стёрты).
 
-**Не работает тач/экран в TWRP.** Значит kernel/DTB в образе не от вашей версии прошивки —
-нужно пересобрать образ с вашими kernel/DTB (см. README) и повторить установку.
+**Не работает тач, экран работает (KG5m).** Сенсор Novatek: драйвер поднимается
+(`getevent -lp` показывает `mtk-tpd`), но при входе в recovery не может загрузить
+прошивку — в dmesg `Direct firmware load for novatek_ts_fw.bin failed with error -2`.
+В дереве upstream лежит только файл FocalTech. Снимите `novatek_ts_fw.bin` со своего
+телефона (в текущем TWRP работает adb: `twrp mount vendor`, затем найти и pull файл),
+положите в `firmware/` репозитория и пересоберите образ — инструкция:
+[firmware/README.md](../firmware/README.md).
+
+**Не работает тач/экран в TWRP** в других случаях. Значит kernel/DTB в образе не от
+вашей версии прошивки — нужно пересобрать образ с вашими kernel/DTB (см. README)
+и повторить установку.
 
 ---
 
