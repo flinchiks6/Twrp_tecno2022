@@ -67,6 +67,11 @@ adb pull /vendor/firmware/novatek_ts_fw.bin .
 Если файла по этому пути нет — посмотреть `adb shell ls /vendor/firmware`
 и `adb shell ls /odm/firmware` и pull найденный файл.
 
+> На части прошивок этот путь не сработает: в обычной Android пользователь
+> `shell` не имеет прав на `/vendor/firmware` — `ls`/`pull` отдадут
+> `Permission denied`. Это Selinux, не поломка: файл на месте, просто без root
+> его не прочитать. Тогда используйте вариант 2 (в TWRP adb идёт от root).
+
 **Вариант 2 — не выходя из TWRP, смонтировать `vendor_a` вручную:**
 
 ```bash
@@ -78,6 +83,18 @@ adb pull /mnt/vendor_stock/firmware/novatek_ts_fw.bin .
 Команды в TWRP выполнять по одной через `adb shell "..."` с ПК: если вставить
 несколько команд подряд в открытый шелл телефона, `twrp` может съесть их как
 script file и команды исказятся.
+
+**Вариант 3 — если mapper-устройства нет** (`ls /dev/block/mapper` пуст или
+в нём нет `vendor_a`): в TWRP мышью нажать Reboot → Fastboot (режим fastbootd),
+затем с ПК снять логический раздел целиком, уже без монтирования на телефоне:
+
+```bat
+fastboot fetch vendor_a vendor_a.img
+```
+
+`vendor_a.img` — ext4-образ раздела (сотни МБ). Достать файл из него на ПК:
+в WSL/Linux — `debugfs -R "dump /firmware/novatek_ts_fw.bin novatek_ts_fw.bin" vendor_a.img`,
+в Windows — открыть `vendor_a.img` архиватором 7-Zip и извлечь `firmware/novatek_ts_fw.bin`.
 
 Альтернатива: скачать стоковую прошивку именно вашей версии KG5m
 (`KG5m-H6125C-...`), распаковать `super.img`, вытащить из него `vendor`
