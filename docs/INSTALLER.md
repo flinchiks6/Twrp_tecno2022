@@ -218,7 +218,8 @@ twrp-installer gsi --image system.img --app chat.apk --apps-mode regular --wipe-
 twrp-installer gsi --image system.img --slot b --dry-run -y
 ```
 
-Флаги: `--slot auto|a|b` (по умолчанию `auto` — текущий активный),
+Флаги: `--slot auto|a|b` (по умолчанию `auto` — стоковый слот из последнего
+бэкапа установщика; если бэкапа нет — текущий активный),
 `--apps-mode system|regular`, `--wipe-data` (`fastboot -w` после прошивки),
 `--timeout` — сколько секунд ждать устройство на каждом переходе
 (по умолчанию 180).

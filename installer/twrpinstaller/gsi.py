@@ -36,6 +36,7 @@ from .device import (
     wait_for_fastboot,
     wait_for_fastbootd,
 )
+from .backup import find_latest_backup, load_state
 from .installer import AVB_FLAGS, connect_fastboot
 from .tools import Tools
 from .utils import CommandResult, ProgressFn, format_bytes, tail_lines
@@ -125,7 +126,7 @@ def apk_system_dir_name(apk) -> str:
 class GsiOptions:
     image: Path
     vbmeta: Optional[Path] = None
-    slot: Optional[str] = None  # None = текущий активный слот
+    slot: Optional[str] = None  # None = стоковый слот из бэкапа, иначе текущий активный
     apps: tuple = ()  # файлы .apk (см. collect_apk_files)
     apps_mode: str = APPS_MODE_SYSTEM  # system | regular | none
     wipe_data: bool = False
@@ -143,6 +144,7 @@ class GsiResult:
     apps_failed: dict = field(default_factory=dict)
     vbmeta_flashed: bool = False
     wiped: bool = False
+    boot_restored: bool = False
     notes: list = field(default_factory=list)
 
     def summary(self) -> str:
@@ -151,6 +153,10 @@ class GsiResult:
         ]
         if self.vbmeta_flashed:
             lines.append("vbmeta прошит с отключённой проверкой (verity/verification).")
+        if self.boot_restored:
+            lines.append(
+                f"Стоковый boot возвращён в слот {self.slot} (иначе телефон грузился бы в TWRP)."
+            )
         if self.wiped:
             lines.append("userdata очищен (fastboot -w).")
         if self.apps_mode == APPS_MODE_SYSTEM and self.apps_installed:
@@ -165,6 +171,33 @@ class GsiResult:
             lines.extend(f"  {name}: {reason}" for name, reason in self.apps_failed.items())
         lines.extend(self.notes)
         return "\n".join(lines)
+
+
+def backup_slot_info() -> Optional[dict]:
+    """Слоты из последнего бэкапа установщика.
+
+    Установщик снимает бэкап до прошивки TWRP, когда активен ещё стоковый
+    слот, а TWRP потом ставится в неактивный. Поэтому из ``state.json``:
+    ``stock_slot`` — слот со стоковым boot (тот, что был активен при бэкапе),
+    ``twrp_slot`` — противоположный (куда установщик прошил TWRP).
+    """
+
+    try:
+        directory = find_latest_backup()
+        if directory is None:
+            return None
+        state = load_state(directory)
+    except Exception:
+        return None
+    stock_slot = parse_slot((state.get("device") or {}).get("current_slot"))
+    if not stock_slot:
+        return None
+    return {
+        "directory": Path(directory),
+        "stock_slot": stock_slot,
+        "twrp_slot": inactive_slot(stock_slot),
+        "partitions": state.get("partitions") or {},
+    }
 
 
 class GsiInstaller:
@@ -184,6 +217,9 @@ class GsiInstaller:
         self.progress = progress
         self._serial: Optional[str] = options.serial
         self._fastboot: Optional[Fastboot] = None
+        self._backup_info: Optional[dict] = backup_slot_info()
+        self._gsi_slot: Optional[str] = None
+        self._twrp_slot: Optional[str] = None
 
     # ------------------------------------------------------------------
     def _step(self, fraction: float, text: str) -> None:
@@ -249,22 +285,109 @@ class GsiInstaller:
             )
         return parse_slot(values.get("current-slot"))
 
-    def _choose_slot(self, fastboot, current_slot: Optional[str]) -> str:
+    def _stock_boot_image(self, slot: str) -> Optional[Path]:
+        """Стоковый boot_<slot>.img из последнего бэкапа установщика, если есть."""
+
+        info = self._backup_info
+        if not info:
+            return None
+        meta = (info.get("partitions") or {}).get(f"boot_{slot}")
+        if not meta:
+            return None
+        path = Path(info["directory"]) / meta.get("file", f"boot_{slot}.img")
+        return path if path.is_file() else None
+
+    def _restore_stock_boot(self, fastboot, slot: str, result: GsiResult) -> bool:
+        """Вернуть стоковый boot в слот с TWRP, чтобы загружалась система, а не TWRP."""
+
+        image = self._stock_boot_image(slot)
+        if image is None:
+            return False
+        self.log(
+            f"В слоте {slot} сейчас TWRP в разделе boot — возвращаю стоковый boot "
+            "из бэкапа, иначе телефон продолжит грузиться в TWRP вместо GSI..."
+        )
+        fastboot.flash(f"boot_{slot}", image)
+        result.boot_restored = True
+        return True
+
+    def _resolve_slots(self, fastboot, current_slot: Optional[str]) -> tuple:
+        """Определить (gsi_slot, twrp_slot).
+
+        GSI должен лежать в слоте со стоковым boot: активный слот с TWRP в
+        boot грузит TWRP, а не систему. Поэтому по умолчанию берётся стоковый
+        слот из бэкапа установщика (был активен до установки TWRP), а не
+        текущий активный — текущий чаще всего и есть слот с TWRP.
+        """
+
         requested = parse_slot(self.options.slot)
+        info = self._backup_info
         if requested:
-            return requested
-        if current_slot:
-            return current_slot
-        try:
-            from_slot = fastboot.info(serial=self._serial).current_slot
-        except Exception:
+            gsi_slot = requested
+            origin = "выбран вручную"
+        elif info:
+            gsi_slot = info["stock_slot"]
+            origin = "стоковый слот из последнего бэкапа установщика"
+        elif current_slot:
+            gsi_slot = current_slot
+            origin = "текущий активный слот"
+        else:
             from_slot = None
-        if from_slot:
-            return from_slot
-        self.log("Предупреждение: текущий слот не определился, считаю активным слот a.")
-        return "a"
+            try:
+                from_slot = parse_slot(fastboot.info(serial=self._serial).current_slot)
+            except Exception:
+                from_slot = None
+            if from_slot:
+                gsi_slot = from_slot
+                origin = "текущий активный слот"
+            else:
+                gsi_slot = "a"
+                origin = "слот a (активный не определился)"
+
+        twrp_slot = info["twrp_slot"] if info else inactive_slot(gsi_slot)
+        self._gsi_slot = gsi_slot
+        self._twrp_slot = twrp_slot
+        self.log(
+            f"GSI будет прошит в логический раздел system_{gsi_slot} ({origin}) "
+            "внутри super (сам super не перезаписывается). "
+            f"Слот с TWRP: {twrp_slot}."
+        )
+        if gsi_slot == twrp_slot:
+            if self._stock_boot_image(gsi_slot) is not None:
+                self.log(
+                    "[!] Внимание: GSI выбран в тот же слот, где сейчас TWRP (boot). "
+                    "Стоковый boot этого слота будет возвращён из бэкапа после установки, "
+                    "иначе телефон продолжит грузиться в TWRP."
+                )
+            else:
+                self.log(
+                    "[!] Внимание: GSI выбран в слот с TWRP (boot), а стокового boot "
+                    "в бэкапе нет — после прошивки телефон продолжит грузиться в TWRP. "
+                    "Прошейте стоковый boot в этот слот вручную и активируйте его."
+                )
+        return gsi_slot, twrp_slot
 
     # ------------------------------------------------------------------
+    def _wait_android_booted(self) -> None:
+        """Дождаться sys.boot_completed=1: adb есть и в TWRP, одного устройства мало."""
+
+        attempts = max(1, int(self.options.wait_timeout // 5))
+        for attempt in range(attempts):
+            try:
+                completed = self._adb_shell("getprop sys.boot_completed", timeout=30).strip()
+            except DeviceError:
+                completed = ""
+            if completed == "1":
+                return
+            if attempt + 1 < attempts:
+                time.sleep(5)
+        raise DeviceError(
+            "После перезагрузки устройство не загрузилось в Android "
+            "(sys.boot_completed так и не стал 1) — похоже, активный boot "
+            "по-прежнему TWRP или recovery. Активируйте слот с GSI и стоковым "
+            "boot: fastboot --set-active=<слот GSI> reboot."
+        )
+
     def _install_apps_regular(self, fastboot, result: GsiResult) -> bool:
         """Приложения обычной установкой после загрузки GSI. True = уже перезагрузились."""
 
@@ -276,6 +399,7 @@ class GsiInstaller:
             return False
 
         self.log("Перезагрузка в только что прошитую систему для установки приложений...")
+        fastboot.set_active(result.slot)
         fastboot.reboot()
         self._serial = wait_for_adb_device(
             self.tools.adb,
@@ -284,6 +408,7 @@ class GsiInstaller:
             states=("device",),
             log=self.log,
         )
+        self._wait_android_booted()
         for apk in apps:
             apk = Path(apk)
             outcome = self._adb_install(apk)
@@ -314,7 +439,7 @@ class GsiInstaller:
         """Копировать APK в /system/app прошитого слота через TWRP. True = сами всё перезагрузили."""
 
         apps = [Path(apk) for apk in self.options.apps]
-        twrp_slot = inactive_slot(gsi_slot)
+        twrp_slot = self._twrp_slot or inactive_slot(gsi_slot)
         mountpoint = "/mnt/system_gsi"
         mapper = f"/dev/block/mapper/system_{gsi_slot}"
 
@@ -326,6 +451,9 @@ class GsiInstaller:
                 self._adb_push(apk, remote)
                 result.apps_installed.append(apk.name)
             self.log(f"[dry-run] adb shell umount {mountpoint}")
+            if gsi_slot == twrp_slot and self._stock_boot_image(gsi_slot) is not None:
+                result.boot_restored = True
+                self.log(f"[dry-run] вернул бы стоковый boot_{gsi_slot} из бэкапа")
             self.log(f"[dry-run] fastboot --set-active={gsi_slot} reboot")
             return True
 
@@ -390,6 +518,8 @@ class GsiInstaller:
         )
         self._serial = chosen
         fastboot.serial = chosen
+        if gsi_slot == twrp_slot:
+            self._restore_stock_boot(fastboot, gsi_slot, result)
         fastboot.set_active(gsi_slot)
         fastboot.reboot()
         return True
@@ -426,17 +556,12 @@ class GsiInstaller:
         self._serial = serial
 
         current_slot = self._ensure_fastbootd(fastboot)
-        gsi_slot = self._choose_slot(fastboot, current_slot)
-        self.log(
-            f"GSI будет прошит в логический раздел system_{gsi_slot} внутри super "
-            "(сам super как раздел не перезаписывается)."
-        )
+        gsi_slot, twrp_slot = self._resolve_slots(fastboot, current_slot)
 
         result = GsiResult(slot=gsi_slot, image=image, apps_mode=apps_mode)
 
         self._step(0.3, "Прошивка GSI в system")
-        extra = [f"--slot={gsi_slot}"] if parse_slot(options.slot) else []
-        fastboot.flash("system", image, extra=extra)
+        fastboot.flash("system", image, extra=[f"--slot={gsi_slot}"])
 
         if options.vbmeta is not None:
             self._step(0.45, "Отключение проверки AVB (vbmeta)")
@@ -455,6 +580,12 @@ class GsiInstaller:
             fastboot.run(["-w"], timeout=300)
             result.wiped = True
 
+        if apps_mode != APPS_MODE_SYSTEM and gsi_slot == twrp_slot:
+            # В целевом слоте TWRP в boot: без стокового boot телефон после
+            # перезагрузки снова уйдёт в TWRP. В system-режиме это делается
+            # в конце _install_apps_to_system (TWRP ещё нужен для копирования).
+            self._restore_stock_boot(fastboot, gsi_slot, result)
+
         rebooted = False
         if apps_mode == APPS_MODE_REGULAR:
             self._step(0.65, "Установка приложений после загрузки")
@@ -465,6 +596,7 @@ class GsiInstaller:
 
         if not rebooted:
             self._step(0.9, "Перезагрузка")
+            fastboot.set_active(gsi_slot)
             fastboot.reboot()
 
         if options.dry_run:
