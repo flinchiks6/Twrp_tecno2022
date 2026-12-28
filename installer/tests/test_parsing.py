@@ -9,7 +9,9 @@ from pathlib import Path
 from twrpinstaller.device import (
     DeviceError,
     inactive_slot,
+    parse_avb_footer_warning,
     parse_getvar,
+    parse_int_size,
     parse_slot,
     validate_boot_image,
 )
@@ -42,6 +44,34 @@ class ParseGetvarTest(unittest.TestCase):
 
     def test_empty(self) -> None:
         self.assertEqual(parse_getvar(""), {})
+
+
+class PartitionSizeTest(unittest.TestCase):
+    def test_decimal_and_hex(self) -> None:
+        self.assertEqual(parse_int_size("33554432"), 33554432)
+        self.assertEqual(parse_int_size("0x2000000"), 33554432)
+        self.assertEqual(parse_int_size(" 0x02000000 "), 33554432)
+        self.assertEqual(parse_int_size(33554432), 33554432)
+
+    def test_junk_returns_none(self) -> None:
+        self.assertIsNone(parse_int_size(None))
+        self.assertIsNone(parse_int_size(""))
+        self.assertIsNone(parse_int_size("unknown"))
+        self.assertIsNone(parse_int_size(0))
+
+    def test_avb_footer_warning_from_log(self) -> None:
+        # Реальная строка из fastboot при прошивке слишком большого образа.
+        text = (
+            "Warning: skip copying boot_b image avb footer "
+            "(boot_b partition size: 33554432, boot_b image size: 67108864).\n"
+            "Writing 'boot_b' FAILED (remote: 'size too large')"
+        )
+        warning = parse_avb_footer_warning(text)
+        self.assertEqual(warning["partition_size"], 33554432)
+        self.assertEqual(warning["image_size"], 67108864)
+
+    def test_avb_footer_warning_absent(self) -> None:
+        self.assertEqual(parse_avb_footer_warning("all good"), {})
 
 
 class SlotTest(unittest.TestCase):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -107,6 +108,51 @@ def parse_slot(value: Optional[str]) -> Optional[str]:
     return None
 
 
+def parse_int_size(value: object) -> Optional[int]:
+    """Разобрать размер раздела из вывода fastboot.
+
+    Загрузчики отдают размер по-разному: десятичным числом
+    (``33554432``), hex-строкой (``0x2000000``) или с суффиксом.
+    Возвращает ``None``, если числа в строке нет.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    text = str(value).strip()
+    match = re.search(r"0x[0-9a-fA-F]+", text)
+    if match:
+        return int(match.group(0), 16)
+    match = re.search(r"\d+", text)
+    if match:
+        return int(match.group(0))
+    return None
+
+
+def parse_avb_footer_warning(output: str) -> dict:
+    """Разобрать предупреждение fastboot про AVB-footer.
+
+    Пример строки хостового fastboot при слишком большом образе::
+
+        Warning: skip copying boot_b image avb footer
+        (boot_b partition size: 33554432, boot_b image size: 67108864).
+
+    Возвращает словарь вида ``{"partition_size": 33554432,
+    "image_size": 67108864}`` (ключи могут отсутствовать).
+    """
+
+    values: dict = {}
+    text = output or ""
+    match = re.search(r"partition size:\s*(\d+)", text, re.IGNORECASE)
+    if match:
+        values["partition_size"] = int(match.group(1))
+    match = re.search(r"image size:\s*(\d+)", text, re.IGNORECASE)
+    if match:
+        values["image_size"] = int(match.group(1))
+    return values
+
+
 def inactive_slot(current: Optional[str]) -> str:
     """Неактивный слот: если текущий ``a`` — вернуть ``b``, и наоборот."""
 
@@ -209,6 +255,9 @@ class Fastboot:
         self.serial = serial
         self.dry_run = dry_run
         self.log = log
+        #: Загрузчик ответил ``unknown command`` на fetch:
+        #: дальнейшие попытки снять разделы бессмысленны (см. ``fetch``).
+        self.fetch_unsupported = False
 
     def _args(self, args: Sequence[str]) -> list:
         command = [str(self.exe)]
@@ -238,6 +287,36 @@ class Fastboot:
             if name in parsed:
                 values[name] = parsed[name]
         return values
+
+    def partition_size(self, partition: str) -> Optional[int]:
+        """Размер раздела в байтах (``getvar partition-size:<имя>``).
+
+        Сначала спрашиваем точное имя (``boot_b``), затем базовое
+        (``boot``) — загрузчики поддерживают то одно, то другое.
+        ``None``, если загрузчик размер не отдаёт (частый случай на MTK)
+        или это dry-run.
+        """
+
+        names = [partition]
+        base, _, slot = partition.rpartition("_")
+        if base and slot in {"a", "b"}:
+            names.append(base)
+        for name in names:
+            result = self.run(["getvar", f"partition-size:{name}"], check=False)
+            text = result.output or ""
+            match = re.search(
+                rf"partition-size:{re.escape(name)}:\s*(0x[0-9a-fA-F]+|\d+)",
+                text,
+                re.IGNORECASE,
+            )
+            if match:
+                size = parse_int_size(match.group(1))
+                if size:
+                    return size
+            size = parse_int_size(parse_getvar(text).get(f"partition-size:{name}"))
+            if size:
+                return size
+        return None
 
     def info(self, *, serial: Optional[str] = None) -> DeviceInfo:
         serial_value = serial or self.serial or "unknown"
@@ -287,6 +366,11 @@ class Fastboot:
                 return dest
             dest.unlink(missing_ok=True)
             errors.append(f"{label}: {tail_lines(result.output, 3) or 'нет вывода'}")
+            if "unknown command" in (result.output or "").lower():
+                # Загрузчик команду fetch не знает вовсе (типично для MTK):
+                # остальные синтаксисы и разделы тоже обречены, не тратим время.
+                self.fetch_unsupported = True
+                break
 
         raise DeviceError(
             "Не удалось снять раздел через fastboot fetch (загрузчик может не поддерживать "
@@ -298,6 +382,26 @@ class Fastboot:
         self.log(f"Прошивка: fastboot {' '.join(args)}")
         result = self.run(args, timeout=FLASH_TIMEOUT, check=False)
         if not result.ok:
+            if "size too large" in (result.output or "").lower():
+                # Образ больше раздела: загрузчик отказал уже после отправки.
+                # Не повторяем дословно загадочный remote-ответ, а сразу
+                # говорим, в чём дело (размеры fastboot печатает в Warning).
+                warning = parse_avb_footer_warning(result.output)
+                sizes = ""
+                if warning.get("partition_size") and warning.get("image_size"):
+                    sizes = (
+                        f" Размер раздела {partition}: {warning['partition_size']} байт, "
+                        f"размер образа: {warning['image_size']} байт."
+                    )
+                raise DeviceError(
+                    f"Не удалось прошить {partition}: образ больше размера раздела "
+                    f"(fastboot: remote: 'size too large').{sizes} Для TECNO KG5 "
+                    "раздел boot — 33554432 байт (32 МиБ): образ должен быть не "
+                    "больше раздела. Образ в 64 МиБ (67108864 байт) собран с "
+                    "неверным BOARD_BOOTIMAGE_PARTITION_SIZE и на KG5 не "
+                    "прошьётся — нужна пересборка с размером 33554432.\n"
+                    + tail_lines(result.output)
+                )
             raise DeviceError(
                 f"Не удалось прошить {partition}.\n{tail_lines(result.output)}"
             )

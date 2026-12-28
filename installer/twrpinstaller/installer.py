@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import APP_NAME, DEVICE_NAME, __version__
+from . import APP_NAME, DEVICE_NAME, KG5_BOOT_PARTITION_SIZE, __version__
 from .backup import (
     BackupResult,
     create_backup,
@@ -139,6 +139,77 @@ def connect_fastboot(
     return Fastboot(tools.fastboot, serial=chosen, log=log), chosen
 
 
+def check_image_fits(
+    fastboot,
+    partition: str,
+    image: Path,
+    *,
+    fallback_size: Optional[int] = None,
+    log: LogFn = lambda _: None,
+    warn_if_unknown: bool = True,
+) -> Optional[int]:
+    """Убедиться, что образ не больше целевого раздела, ДО прошивки чего-либо.
+
+    Размер раздела спрашиваем у загрузчика (``getvar partition-size:``);
+    если загрузчик его не отдаёт, используем ``fallback_size`` (для boot
+    на KG5 это известные 32 МиБ). Если размер неизвестен вообще —
+    предупреждаем и возвращаем ``None`` (прошивку не блокируем).
+
+    Поднимает :class:`DeviceError`, если образ гарантированно не влезет:
+    иначе пользователь сначала прошивает vbmeta, и только потом загрузчик
+    отвечает на ``flash boot`` бесполезным ``size too large``.
+    """
+
+    image = Path(image)
+    image_size = image.stat().st_size
+
+    partition_size: Optional[int] = None
+    getter = getattr(fastboot, "partition_size", None)
+    if callable(getter):
+        try:
+            partition_size = getter(partition)
+        except Exception:  # getvar не должен ронять установку
+            partition_size = None
+    source = "fastboot getvar partition-size"
+    if not partition_size and fallback_size:
+        partition_size = fallback_size
+        source = "известный размер раздела для этого устройства"
+
+    if not partition_size:
+        if warn_if_unknown:
+            log(
+                f"Предупреждение: не удалось определить размер раздела {partition} "
+                f"(образ {image.name}: {format_bytes(image_size)}). "
+                "Если образ больше раздела, fastboot завершится ошибкой 'size too large'."
+            )
+        return None
+
+    log(
+        f"Проверка размера: образ {image.name} — {format_bytes(image_size)} "
+        f"({image_size} байт), раздел {partition} — {format_bytes(partition_size)} "
+        f"({partition_size} байт, {source})"
+    )
+    if image_size > partition_size:
+        details = ""
+        if partition.startswith("boot"):
+            details = (
+                " Для TECNO KG5 раздел boot — 33554432 байта (32 МиБ); образ в "
+                "67108864 байта (64 МиБ), который публикуется в старом релизе "
+                "twrp-kg5-52141190090, собран с неверным "
+                "BOARD_BOOTIMAGE_PARTITION_SIZE := 67108864 (avbtool дополняет "
+                "такой образ до 64 МиБ) и на KG5 не прошьётся. Нужна пересборка "
+                "образа с BOARD_BOOTIMAGE_PARTITION_SIZE := 33554432 (исправлено "
+                "в workflow сборки этого репозитория)."
+            )
+        raise DeviceError(
+            f"Образ {image} не помещается в раздел {partition}: "
+            f"{image_size} байт > {partition_size} байт. "
+            f"Прошить его нельзя — загрузчик ответит `remote: 'size too large'`.{details} "
+            "Устройство не изменено: vbmeta и boot не прошивались."
+        )
+    return partition_size
+
+
 class Installer:
     """Пошаговая установка TWRP: проверка → бэкап → AVB → boot → слот."""
 
@@ -193,6 +264,33 @@ class Installer:
                 )
             return requested
         return inactive_slot(info.current_slot)
+
+    def _check_images_fit(self, fastboot: Fastboot, info: DeviceInfo, target_slot: str) -> None:
+        """Проверить размеры boot/vbmeta ДО бэкапа и до прошивки vbmeta.
+
+        Иначе образ на 64 МиБ при разделе boot в 32 МиБ сначала «успешно»
+        прошивает отключённый vbmeta и только потом падает с
+        ``size too large`` на boot — устройство изменено, TWRP не поставлен.
+        """
+
+        fallback = KG5_BOOT_PARTITION_SIZE if info.is_supported_product else None
+        check_image_fits(
+            fastboot,
+            f"boot_{target_slot}",
+            Path(self.options.image),
+            fallback_size=fallback,
+            log=self.log,
+        )
+        if self.options.vbmeta is not None:
+            # vbmeta обычно на порядки меньше раздела; проверяем только
+            # если загрузчик отдал размер, молча пропускаем иначе.
+            check_image_fits(
+                fastboot,
+                f"vbmeta_{target_slot}",
+                Path(self.options.vbmeta),
+                log=self.log,
+                warn_if_unknown=False,
+            )
 
     def _prepare_backup(self, fastboot: Fastboot, info: DeviceInfo) -> Optional[BackupResult]:
         if not self.options.do_backup:
@@ -270,6 +368,11 @@ class Installer:
 
         result = InstallResult(info=info, original_slot=info.current_slot, target_slot=target_slot)
 
+        # Размер проверяем до бэкапа и до прошивки vbmeta: если образ
+        # больше раздела (старая сборка на 64 МиБ при разделе в 32 МиБ),
+        # устройство останется нетронутым, а не полу-прошитым.
+        self._check_images_fit(fastboot, info, target_slot)
+
         backup = self._prepare_backup(fastboot, info)
         result.backup = backup
 
@@ -344,6 +447,7 @@ def restore_backup(
         if not image.is_file():
             log(f"Предупреждение: файл {image} отсутствует — пропускаю.")
             continue
+        check_image_fits(fastboot, name, image, log=log, warn_if_unknown=False)
         fastboot.flash(name, image)
         flashed.append(name)
 

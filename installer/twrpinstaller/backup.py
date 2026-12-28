@@ -81,6 +81,7 @@ def create_backup(
     partitions_state: dict = {}
 
     total = max(1, len(partitions))
+    fetch_skipped_announced = False
     for index, partition in enumerate(partitions):
         if progress is not None:
             progress(index, total)
@@ -89,6 +90,22 @@ def create_backup(
             base, slot = partition, ""
         dest = directory / f"{partition}.img"
         log(f"[{index + 1}/{total}] {partition}")
+        if getattr(fastboot, "fetch_unsupported", False):
+            # Загрузчик не знает команду fetch (MTK отвечает
+            # ``unknown command``): остальные разделы тем же способом
+            # не сниммутся, даже не пробуем — иначе на каждый раздел
+            # уйдёт по три бесполезных попытки.
+            message = (
+                "fastboot fetch не поддерживается загрузчиком "
+                "(unknown command) — раздел не снят"
+            )
+            failed[partition] = message
+            if not fetch_skipped_announced:
+                log(f"  пропущено: {message}; остальные разделы пропускаю")
+                fetch_skipped_announced = True
+            else:
+                log(f"  пропущено: {message}")
+            continue
         try:
             fastboot.fetch(base, slot or None, dest)
         except DeviceError as exc:

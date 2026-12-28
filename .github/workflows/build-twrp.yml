@@ -203,6 +203,35 @@ jobs:
 
           ls -la "$DEST" | head -n 30
 
+          # Исправление размера раздела boot.
+          #
+          # Реальный раздел boot на KG5 — 33554432 байта (32 МиБ), это же
+          # печатает сам fastboot: "(boot_b partition size: 33554432, ...)".
+          # В актуальном дереве устройства стоит 67108864 (64 МиБ): с таким
+          # значением сборка проходит, avbtool дополняет образ нулями ровно
+          # до 64 МиБ, а прошить его на телефон нельзя — загрузчик отвечает
+          # "remote: 'size too large'" (образ twrp-kg5-52141190090 именно
+          # такой). Принудительно ставим правильное значение во всех
+          # присваиваниях; если переменной в дереве нет — добавляем в конец.
+          BOOT_PARTITION_SIZE=33554432
+          if [ -f "$DEST/BoardConfig.mk" ]; then
+            if grep -q '^BOARD_BOOTIMAGE_PARTITION_SIZE[[:space:]]*:=' "$DEST/BoardConfig.mk"; then
+              sed -i -E \
+                "s/^BOARD_BOOTIMAGE_PARTITION_SIZE[[:space:]]*:=.*/BOARD_BOOTIMAGE_PARTITION_SIZE := $BOOT_PARTITION_SIZE/" \
+                "$DEST/BoardConfig.mk"
+            else
+              echo "BOARD_BOOTIMAGE_PARTITION_SIZE := $BOOT_PARTITION_SIZE" >> "$DEST/BoardConfig.mk"
+            fi
+            echo "BOARD_BOOTIMAGE_PARTITION_SIZE после патча (должно быть $BOOT_PARTITION_SIZE):"
+            grep -n '^BOARD_BOOTIMAGE_PARTITION_SIZE' "$DEST/BoardConfig.mk" || true
+            if grep -qE '^BOARD_BOOTIMAGE_PARTITION_SIZE[[:space:]]*:=[[:space:]]*67108864' "$DEST/BoardConfig.mk"; then
+              echo "::error::Не удалось исправить BOARD_BOOTIMAGE_PARTITION_SIZE в $DEST/BoardConfig.mk"
+              exit 1
+            fi
+          else
+            echo "::warning::Нет $DEST/BoardConfig.mk — патч размера boot пропущен"
+          fi
+
       - name: Swap 12 ГБ
         uses: pierotofy/set-swap-space@master
         with:
@@ -226,6 +255,23 @@ jobs:
           OUT="out/target/product/${{ inputs.DEVICE_NAME }}"
           DEST="$GITHUB_WORKSPACE/artifacts"
           mkdir -p "$DEST"
+
+          # Контроль размера: раздел boot на KG5 — всего 33554432 байта
+          # (32 МиБ). Образ больше раздела на телефон не прошьётся
+          # ("remote: 'size too large'"), такой образ в Release не публикуем.
+          # С правильным BOARD_BOOTIMAGE_PARTITION_SIZE avbtool дополняет
+          # образ ровно до 33554432 байт, и проверка проходит.
+          MAX_BOOT_SIZE=33554432
+          for candidate in "$OUT/boot.img" "$OUT/recovery.img"; do
+            if [ -f "$candidate" ]; then
+              image_size="$(stat -c%s "$candidate")"
+              echo "Размер $candidate: $image_size байт (лимит раздела boot на KG5: $MAX_BOOT_SIZE)"
+              if [ "$image_size" -gt "$MAX_BOOT_SIZE" ]; then
+                echo "::error::$candidate слишком большой: $image_size > $MAX_BOOT_SIZE байт. Проверьте BOARD_BOOTIMAGE_PARTITION_SIZE в дереве устройства (для KG5 нужно 33554432, не 67108864) и уменьшите ramdisk."
+                exit 1
+              fi
+            fi
+          done
 
           if [ -f "$OUT/boot.img" ]; then
             cp "$OUT/boot.img" "$DEST/twrp-kg5-boot.img"
@@ -297,7 +343,7 @@ jobs:
             `${{ inputs.MANIFEST_BRANCH }}`.
 
             ### Файлы
-            - `twrp-kg5-boot.img` — TWRP, прошивается в **boot** (recovery-раздела у KG5 нет);
+            - `twrp-kg5-boot.img` — TWRP, прошивается в **boot** (recovery-раздела у KG5 нет); размер — ровно 33554432 байта (32 МиБ), как раздел boot на KG5 (образы на 64 МиБ из старых релизов на телефон не прошьются: `size too large`);
             - `vbmeta-disabled.img` — пустой vbmeta с `--flags 3` (отключение проверки AVB);
             - `SHA256SUMS.txt` — контрольные суммы.
 

@@ -149,6 +149,22 @@ fastboot --disable-verity --disable-verification flash vbmeta vbmeta-disabled.im
 
 ## 4. Прошивка TWRP в неактивный слот
 
+> ⚠️ **Сначала проверьте размер образа.** Раздел `boot` на KG5 — 33554432 байта
+> (32 МиБ). Образ больше раздела загрузчик не прошьёт (`remote: 'size too large'`).
+> Именно такой — 67108864 байта (64 МиБ) — лежит в старом Release
+> `twrp-kg5-52141190090`: он собран с неверным
+> `BOARD_BOOTIMAGE_PARTITION_SIZE := 67108864` в дереве устройства, и `avbtool`
+> дополнил его нулями до 64 МиБ. Такой файл не «обрезайте» вручную (в конце
+> лежит AVB footer) — пересоберите образ workflow сборки: он теперь сам ставит
+> правильный размер 33554432 в дерево и не публикует образ больше раздела.
+> Проверка вручную:
+>
+> ```bash
+> stat -c%s twrp-kg5-boot.img        # Linux: должно быть <= 33554432
+> # Windows PowerShell: (Get-Item .\twrp-kg5-boot.img).Length
+> fastboot getvar partition-size:boot_b   # 33554432 или 0x2000000
+> ```
+
 Узнайте текущий активный слот:
 
 ```bash
@@ -236,6 +252,7 @@ fastboot reboot
 | «Your device has failed verification», не грузится | перепрошейте `vbmeta` с `--disable-verity --disable-verification` или стоковый `vbmeta` из бэкапа |
 | Не работает тач/экран в TWRP | kernel/DTB в дереве не от вашей прошивки — см. README (подложить свои и пересобрать) |
 | Не монтируется `/data` | введите PIN/ключ; если не помогает — Format Data (стирает данные) |
+| `remote: 'size too large'`, `skip copying ... avb footer (partition size: 33554432, image size: 67108864)` | образ больше раздела boot (32 МиБ). Старая сборка на 64 МиБ не прошьётся — пересоберите образ (workflow теперь ставит `BOARD_BOOTIMAGE_PARTITION_SIZE=33554432` и проверяет размер перед публикацией) |
 | `remote: not allowed in locked state` | загрузчик не разблокирован (шаг 2) |
 | fastboot не видит телефон | другой кабель/порт, переустановить platform-tools, на Windows — драйверы |
 | Телефон вообще не включается | BROM через mtkclient: `python mtk.py w boot_a boot_a.img`, при необходимости `python mtk.py wl stock_dump` |

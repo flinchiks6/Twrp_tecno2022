@@ -36,6 +36,21 @@ class FakeFastboot:
         return dest
 
 
+class UnsupportedFastboot(FakeFastboot):
+    """Загрузчик не знает fetch (MTK: remote 'unknown command')."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fetch_unsupported = False
+
+    def fetch(self, base_name: str, slot, dest: Path) -> Path:
+        self.fetch_unsupported = True
+        self.calls.append(f"{base_name}_{slot}" if slot else base_name)
+        from twrpinstaller.device import DeviceError
+
+        raise DeviceError("FAILED (remote: 'unknown command')")
+
+
 class FakeInfo:
     serial = "ABC123"
     product = "KG5"
@@ -82,6 +97,21 @@ class CreateBackupTest(unittest.TestCase):
             state = load_state(result.directory)
             self.assertIn("vbmeta_a", state["failed"])
             self.assertIn("boot_b", state["partitions"])
+
+    def test_unsupported_fetch_is_not_retried_for_every_partition(self) -> None:
+        # Раньше на MTK каждый из 4 разделов пробовался тремя синтаксисами
+        # fetch (12 заведомо провальных команд). Теперь после первого
+        # 'unknown command' остальные разделы помечаются без попыток.
+        with tempfile.TemporaryDirectory() as tmp:
+            fastboot = UnsupportedFastboot()
+            result = create_backup(
+                fastboot,  # type: ignore[arg-type]
+                FakeInfo(),  # type: ignore[arg-type]
+                dest_root=Path(tmp),
+            )
+            self.assertEqual(fastboot.calls, ["boot_a"])
+            self.assertEqual(set(result.failed), set(BACKUP_PARTITIONS))
+            self.assertFalse(result.files)
 
     def test_verify_detects_corruption(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
