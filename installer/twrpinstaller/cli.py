@@ -119,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gsi.add_argument("--image", required=True, help="GSI system .img (sparse или ext4 образ)")
     gsi.add_argument("--vbmeta", help="vbmeta-disabled.img — прошить с отключённой проверкой AVB")
-    gsi.add_argument("--slot", choices=["auto", "a", "b"], default="auto", help="слот для GSI (по умолчанию текущий)")
+    gsi.add_argument("--slot", choices=["auto", "a", "b"], default="auto", help="слот для GSI (по умолчанию стоковый из бэкапа установщика, иначе текущий активный)")
     gsi.add_argument(
         "--app", dest="apps", action="append", default=[], metavar="APK|DIR",
         help="приложение для установки после GSI: .apk файл или папка с .apk (флаг можно повторять)",

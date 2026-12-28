@@ -663,7 +663,7 @@ class GsiWindow(tk.Toplevel):
         frame.pack(fill="x", **pad)
         row = ttk.Frame(frame)
         row.pack(fill="x", padx=8, pady=6)
-        ttk.Radiobutton(row, text="Авто (текущий активный)", variable=self.slot_var, value="auto").pack(side="left")
+        ttk.Radiobutton(row, text="Авто (стоковый слот)", variable=self.slot_var, value="auto").pack(side="left")
         ttk.Radiobutton(row, text="a", variable=self.slot_var, value="a").pack(side="left", padx=(12, 0))
         ttk.Radiobutton(row, text="b", variable=self.slot_var, value="b").pack(side="left", padx=(12, 0))
         ttk.Checkbutton(

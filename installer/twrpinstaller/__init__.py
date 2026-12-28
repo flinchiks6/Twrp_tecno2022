@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 APP_NAME = "TWRP Installer"
 DEVICE_NAME = "TECNO KG5 (Tecno Spark Go 2022)"
