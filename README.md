@@ -110,7 +110,11 @@
   `twrp-installer` для Linux x86_64 и `twrp-installer-arm64` для Linux arm64 —
   актуальная сборка
   **[installer-52158704861](https://github.com/calfetka6/Twrp_tecno2022/releases/tag/installer-52158704861)**;
-* если `adb`/`fastboot` не установлены, приложение может скачать официальные platform-tools.
+* если `adb`/`fastboot` не установлены, приложение может скачать официальные platform-tools;
+* умеет прошивать **GSI** с ПК в логический `system` внутри `super` (через fastbootd,
+  сам `super` не перезаписывается) и автоматически ставить после этого выбранные
+  приложения — либо как системные в `/system/app`, либо обычной установкой после загрузки:
+  кнопка «Прошить GSI…» в GUI или команда `twrp-installer gsi --image system.img --app myapp.apk`.
 
 Подробная инструкция: **[docs/INSTALLER.md](docs/INSTALLER.md)**.
 

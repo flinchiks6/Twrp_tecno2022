@@ -191,13 +191,25 @@ def list_adb_devices(adb: Path) -> list:
 
 
 def list_fastboot_devices(fastboot: Path) -> list:
+    return [serial for serial, _mode in list_fastboot_modes(fastboot)]
+
+
+def list_fastboot_modes(fastboot: Path) -> list:
+    """Пары ``(serial, режим)`` из ``fastboot devices`` (``fastboot``/``fastbootd``)."""
+
     result = run_command([fastboot, "devices"], timeout=30)
-    serials = []
+    entries = []
     for line in (result.stdout or "").splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[1] in {"fastboot", "fastbootd"}:
-            serials.append(parts[0])
-    return serials
+            entries.append((parts[0], parts[1]))
+    return entries
+
+
+def list_fastbootd_devices(fastboot: Path) -> list:
+    """Серийники устройств именно в fastbootd (нужен для логических разделов)."""
+
+    return [serial for serial, mode in list_fastboot_modes(fastboot) if mode == "fastbootd"]
 
 
 def reboot_to_bootloader(adb: Path, serial: Optional[str] = None, *, log: LogFn = lambda _: None) -> None:
@@ -238,6 +250,125 @@ def wait_for_fastboot(
     if serial:
         hint += f" Ожидался serial={serial}."
     raise DeviceError(hint)
+
+
+def wait_for_fastbootd(
+    fastboot: Path,
+    *,
+    serial: Optional[str] = None,
+    timeout: float = 120.0,
+    log: LogFn = lambda _: None,
+) -> str:
+    """Ждать появления устройства в режиме fastbootd."""
+
+    deadline = time.time() + timeout
+    announced = False
+    while time.time() < deadline:
+        serials = list_fastbootd_devices(fastboot)
+        if serial and serial in serials:
+            return serial
+        if serials and not serial:
+            return serials[0]
+        if not announced:
+            log("Ожидание устройства в режиме fastbootd...")
+            announced = True
+        time.sleep(2)
+    hint = (
+        "Устройство не появилось в fastbootd. Нужен режим fastbootd (логические "
+        "разделы внутри super), а не обычный fastboot загрузчика."
+    )
+    if serial:
+        hint += f" Ожидался serial={serial}."
+    raise DeviceError(hint)
+
+
+def wait_for_adb_device(
+    adb: Path,
+    *,
+    serial: Optional[str] = None,
+    timeout: float = 180.0,
+    states: Iterable[str] = ("device",),
+    log: LogFn = lambda _: None,
+) -> str:
+    """Ждать устройство в adb в одном из нужных состояний (device/recovery)."""
+
+    wanted = set(states)
+    deadline = time.time() + timeout
+    announced = False
+    while time.time() < deadline:
+        ready = [entry for entry in list_adb_devices(adb) if entry.state in wanted]
+        if serial:
+            if any(entry.serial == serial for entry in ready):
+                return serial
+        elif ready:
+            return ready[0].serial
+        if not announced:
+            log(f"Ожидание устройства в adb ({'/'.join(sorted(wanted))})...")
+            announced = True
+        time.sleep(2)
+    raise DeviceError(
+        f"Устройство не появилось в adb в состоянии {sorted(wanted)} за {timeout:.0f} с. "
+        "Проверьте кабель и разрешение отладки по USB на экране телефона."
+    )
+
+
+def _adb_args(adb: Path, serial: Optional[str], rest: Sequence[str]) -> list:
+    command = [str(adb)]
+    if serial:
+        command.extend(["-s", serial])
+    command.extend(str(arg) for arg in rest)
+    return command
+
+
+def adb_shell(
+    adb: Path,
+    command: str,
+    *,
+    serial: Optional[str] = None,
+    timeout: float = 180.0,
+) -> str:
+    """Выполнить одну shell-команду на телефоне, вернуть вывод."""
+
+    result = run_command(_adb_args(adb, serial, ["shell", command]), timeout=timeout)
+    if not result.ok:
+        raise DeviceError(
+            f"Команда на устройстве не выполнилась: {command}\n{tail_lines(result.output)}"
+        )
+    return result.output
+
+
+def adb_push(
+    adb: Path,
+    local: Path,
+    remote: str,
+    *,
+    serial: Optional[str] = None,
+    timeout: float = 900.0,
+) -> None:
+    """Скопировать файл с ПК на телефон (``adb push``)."""
+
+    result = run_command(
+        _adb_args(adb, serial, ["push", str(local), remote]), timeout=timeout
+    )
+    if not result.ok:
+        raise DeviceError(
+            f"Не удалось скопировать {local} на устройство ({remote}).\n"
+            f"{tail_lines(result.output)}"
+        )
+
+
+def adb_install(
+    adb: Path,
+    apk: Path,
+    *,
+    serial: Optional[str] = None,
+    timeout: float = 900.0,
+) -> "CommandResult":
+    """Обычная установка APK (``adb install -r``); результат не бросает, возвращаем его."""
+
+    return run_command(
+        _adb_args(adb, serial, ["install", "-r", str(apk)]), timeout=timeout
+    )
 
 
 class Fastboot:
@@ -393,13 +524,19 @@ class Fastboot:
                         f" Размер раздела {partition}: {warning['partition_size']} байт, "
                         f"размер образа: {warning['image_size']} байт."
                     )
-                raise DeviceError(
-                    f"Не удалось прошить {partition}: образ больше размера раздела "
-                    f"(fastboot: remote: 'size too large').{sizes} Для TECNO KG5 "
-                    "раздел boot — 33554432 байт (32 МиБ): образ должен быть не "
+                advice = (
+                    "Для TECNO KG5 раздел boot — 33554432 байт (32 МиБ): образ должен быть не "
                     "больше раздела. Образ в 64 МиБ (67108864 байт) собран с "
                     "неверным BOARD_BOOTIMAGE_PARTITION_SIZE и на KG5 не "
-                    "прошьётся — нужна пересборка с размером 33554432.\n"
+                    "прошьётся — нужна пересборка с размером 33554432."
+                    if partition.startswith("boot")
+                    else "Образ больше целевого раздела: для логических разделов внутри "
+                    "super (system и т.п.) не хватает места в группе super либо раздел "
+                    "меньше образа — проверьте размер образа и свободное место в super."
+                )
+                raise DeviceError(
+                    f"Не удалось прошить {partition}: образ больше размера раздела "
+                    f"(fastboot: remote: 'size too large').{sizes} {advice}\n"
                     + tail_lines(result.output)
                 )
             raise DeviceError(

@@ -12,6 +12,7 @@ from . import APP_NAME, DEVICE_NAME, DEFAULT_REPO, __version__
 from .backup import backup_root, create_backup, find_latest_backup, verify_backup
 from .device import DeviceError, validate_boot_image
 from .download import DownloadError, fetch_latest_images, resolve_token
+from .gsi import GsiInstaller, GsiOptions, collect_apk_files, validate_gsi_image
 from .installer import InstallOptions, Installer, connect_fastboot, probe, restore_backup
 from .tools import Tools, ToolsError, require_tools, tools_version
 from .utils import default_backup_root, format_bytes, tail_lines
@@ -113,6 +114,24 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument("--repo", default=DEFAULT_REPO)
     download.add_argument("--dest", help="папка для файлов")
 
+    gsi = subparsers.add_parser(
+        "gsi", help="прошить GSI в логический system (fastbootd) и установить приложения"
+    )
+    gsi.add_argument("--image", required=True, help="GSI system .img (sparse или ext4 образ)")
+    gsi.add_argument("--vbmeta", help="vbmeta-disabled.img — прошить с отключённой проверкой AVB")
+    gsi.add_argument("--slot", choices=["auto", "a", "b"], default="auto", help="слот для GSI (по умолчанию текущий)")
+    gsi.add_argument(
+        "--app", dest="apps", action="append", default=[], metavar="APK|DIR",
+        help="приложение для установки после GSI: .apk файл или папка с .apk (флаг можно повторять)",
+    )
+    gsi.add_argument(
+        "--apps-mode", choices=["system", "regular"], default="system",
+        help="system — копировать в /system/app через TWRP (предустановленные); "
+        "regular — adb install после загрузки GSI",
+    )
+    gsi.add_argument("--wipe-data", action="store_true", help="стереть userdata после прошивки (fastboot -w)")
+    gsi.add_argument("--timeout", type=float, default=180.0, help="сколько ждать устройство, сек.")
+
     # Дублируем общие флаги в подкомандах, чтобы работали оба порядка:
     #   twrp-installer --token X install
     #   twrp-installer install --token X
@@ -125,7 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
         (("-y", "--yes"), {"action": "store_true", "help": "без вопросов подтверждения"}),
         (("--dry-run",), {"action": "store_true", "help": "показать команды, ничего не меняя"}),
     )
-    for sub in (install, restore, backup, doctor, download):
+    for sub in (install, restore, backup, doctor, download, gsi):
         for flags, kwargs in shared:
             sub.add_argument(*flags, default=argparse.SUPPRESS, **kwargs)
 
@@ -285,6 +304,76 @@ def cmd_install(args, console: Console) -> int:
     return 0
 
 
+def cmd_gsi(args, console: Console) -> int:
+    try:
+        image = validate_gsi_image(Path(args.image))
+        apps = collect_apk_files(getattr(args, "apps", []) or [])
+    except DeviceError as exc:
+        console(f"{ERR} {exc}")
+        return 1
+
+    vbmeta = Path(args.vbmeta) if args.vbmeta else None
+    if vbmeta is not None and not vbmeta.is_file():
+        console(f"{ERR} Файл vbmeta не найден: {vbmeta}")
+        return 1
+
+    try:
+        tools = _resolve_tools(args, console)
+    except ToolsError as exc:
+        console(f"{ERR} {exc}")
+        return 1
+
+    console("")
+    console(f"{STEP} План прошивки GSI:")
+    console(f"   образ system: {image} ({format_bytes(image.stat().st_size)})")
+    console(f"   vbmeta:       {vbmeta if vbmeta else 'не указан (verity не отключается)'}")
+    console(f"   слот:         {'текущий (авто)' if args.slot == 'auto' else args.slot}")
+    if apps:
+        mode_text = (
+            "в /system/app через TWRP (предустановленные)"
+            if args.apps_mode == "system"
+            else "обычной установкой после загрузки (adb install)"
+        )
+        console(f"   приложения:   {len(apps)} шт. — {mode_text}")
+        for apk in apps:
+            console(f"     - {apk}")
+    else:
+        console("   приложения:   нет")
+    console(f"   стереть userdata: {'да' if args.wipe_data else 'нет'}")
+    console("")
+    console(
+        f"{WARN} GSI пишется в логический раздел system внутри super через fastbootd, "
+        "сам раздел super не перезаписывается."
+    )
+
+    if not args.dry_run and not _confirm("Продолжить прошивку GSI?", assume_yes=args.yes):
+        console("Отменено.")
+        return 1
+
+    options = GsiOptions(
+        image=image,
+        vbmeta=vbmeta,
+        slot=None if args.slot == "auto" else args.slot,
+        apps=tuple(apps),
+        apps_mode=args.apps_mode,
+        wipe_data=args.wipe_data,
+        dry_run=args.dry_run,
+        serial=args.serial,
+        wait_timeout=args.timeout,
+    )
+
+    try:
+        result = GsiInstaller(tools, options, log=console).run()
+    except DeviceError as exc:
+        console("")
+        console(f"{ERR} {exc}")
+        return 1
+    console("")
+    console(f"{OK} Готово.")
+    console(result.summary())
+    return 0
+
+
 def cmd_backup(args, console: Console) -> int:
     if args.verify:
         directory = Path(args.backup_dir) if args.backup_dir else find_latest_backup()
@@ -368,6 +457,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "install": cmd_install,
         "backup": cmd_backup,
         "restore": cmd_restore,
+        "gsi": cmd_gsi,
     }
     handler = handlers.get(args.command)
     if handler is None:
