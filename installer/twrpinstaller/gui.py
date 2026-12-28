@@ -14,6 +14,7 @@ from . import APP_NAME, DEFAULT_REPO, DEVICE_NAME, __version__
 from .backup import backup_root, create_backup, find_latest_backup
 from .device import DeviceError, list_adb_devices, reboot_to_bootloader
 from .download import DownloadError, fetch_latest_images, resolve_token
+from .gsi import GsiInstaller, GsiOptions, collect_apk_files, validate_gsi_image
 from .installer import InstallOptions, Installer, connect_fastboot, probe, restore_backup
 from .tools import Tools, ToolsError, app_data_dir, find_tools, install_platform_tools
 from .utils import IS_WINDOWS, format_bytes, open_folder
@@ -217,6 +218,8 @@ class App(tk.Tk):
         self.install_button.pack(side="left", ipadx=10, ipady=4)
         self.backup_button = ttk.Button(frame, text="Только бэкап", command=self.on_backup_only)
         self.backup_button.pack(side="left", padx=(8, 0))
+        self.gsi_button = ttk.Button(frame, text="Прошить GSI…", command=self.on_gsi)
+        self.gsi_button.pack(side="left", padx=(8, 0))
         self.restore_button = ttk.Button(frame, text="Вернуть сток", command=self.on_restore)
         self.restore_button.pack(side="left", padx=(8, 0))
         self.log_button = ttk.Button(frame, text="Сохранить лог", command=self.on_save_log)
@@ -316,6 +319,7 @@ class App(tk.Tk):
         self.install_button.configure(state="normal" if idle and self.image_path else "disabled")
         self.backup_button.configure(state="normal" if idle and self.tools.fastboot else "disabled")
         self.restore_button.configure(state="normal" if idle and self.tools.fastboot else "disabled")
+        self.gsi_button.configure(state="normal" if idle and self.tools.fastboot and self.tools.adb else "disabled")
         self.download_button.configure(state="normal" if idle and github else "disabled")
         self.tools_button.configure(state="normal" if idle and not self.tools.ready else "disabled")
 
@@ -508,6 +512,18 @@ class App(tk.Tk):
 
         self._spawn(job, done)
 
+    def on_gsi(self) -> None:
+        if not self.tools.fastboot or not self.tools.adb:
+            messagebox.showwarning(
+                "Нет инструментов",
+                "Для GSI нужны fastboot и adb. Установите их кнопкой "
+                "«Скачать/обновить platform-tools» в главном окне.",
+            )
+            return
+        if self.busy:
+            return
+        GsiWindow(self)
+
     def on_backup_only(self) -> None:
         def job():
             tools = find_tools()
@@ -564,3 +580,289 @@ class App(tk.Tk):
         text = self.log_text.get("1.0", "end")
         Path(path).write_text(text, encoding="utf-8")
         self.log(f"[ok] Журнал сохранён: {path}")
+
+
+class GsiWindow(tk.Toplevel):
+    """Окно прошивки GSI (logical system в super) и установки приложений после неё."""
+
+    MODE_DESCRIPTIONS = {
+        "system": (
+            "Приложения копируются в /system/app прямо в прошитый образ "
+            "(через TWRP) и становятся предустановленными системными."
+        ),
+        "regular": (
+            "Телефон загружается в GSI, затем приложения ставятся обычной "
+            "установкой (adb install) — как из проводника."
+        ),
+        "none": "Приложения из списка устанавливаться не будут — только сам GSI.",
+    }
+
+    def __init__(self, parent: "App") -> None:
+        super().__init__(parent)
+        self.parent_app = parent
+        self.title("Прошивка GSI и установка приложений")
+        self.geometry("660x600")
+        self.minsize(580, 520)
+        self.transient(parent)
+        self._destroyed = False
+
+        self.image_var = tk.StringVar()
+        self.vbmeta_var = tk.StringVar()
+        self.slot_var = tk.StringVar(value="auto")
+        self.mode_var = tk.StringVar(value="system")
+        self.mode_desc_var = tk.StringVar(value=self.MODE_DESCRIPTIONS["system"])
+        self.apps_count_var = tk.StringVar(value="Приложений не выбрано")
+        self.wipe_var = tk.BooleanVar(value=False)
+        self.apps: list = []
+
+        self._build()
+        self._poll()
+
+    # ------------------------------------------------------------------
+    def _build(self) -> None:
+        pad = {"padx": 10, "pady": (4, 2)}
+
+        intro = ttk.Label(
+            self,
+            text=(
+                "GSI — это образ системного раздела. Он пишется в логический "
+                "раздел system внутри super через fastbootd (сам раздел super "
+                "не перезаписывается), после чего при желании можно сразу "
+                "установить выбранные приложения."
+            ),
+            wraplength=620,
+            justify="left",
+        )
+        intro.pack(fill="x", padx=10, pady=(10, 4))
+
+        frame = ttk.LabelFrame(self, text="1 · Образ GSI (system.img)")
+        frame.pack(fill="x", **pad)
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=8, pady=6)
+        ttk.Entry(row, textvariable=self.image_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="Выбрать…", command=self._pick_image).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            frame,
+            text="Подойдёт sparse-образ или ext4-образ system.img (Android 11 для этого устройства).",
+            style="Sub.TLabel",
+        ).pack(anchor="w", padx=8, pady=(0, 6))
+
+        frame = ttk.LabelFrame(self, text="2 · vbmeta (необязательно)")
+        frame.pack(fill="x", **pad)
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=8, pady=6)
+        ttk.Entry(row, textvariable=self.vbmeta_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="Выбрать…", command=self._pick_vbmeta).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            frame,
+            text="vbmeta-disabled.img прошьётся с отключённой проверкой AVB — без неё GSI может не загрузиться.",
+            style="Sub.TLabel",
+        ).pack(anchor="w", padx=8, pady=(0, 6))
+
+        frame = ttk.LabelFrame(self, text="3 · Слот и очистка данных")
+        frame.pack(fill="x", **pad)
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=8, pady=6)
+        ttk.Radiobutton(row, text="Авто (текущий активный)", variable=self.slot_var, value="auto").pack(side="left")
+        ttk.Radiobutton(row, text="a", variable=self.slot_var, value="a").pack(side="left", padx=(12, 0))
+        ttk.Radiobutton(row, text="b", variable=self.slot_var, value="b").pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(
+            frame,
+            text="Стереть userdata после прошивки (полный сброс; нужно, если GSI не загружается со старыми данными)",
+            variable=self.wipe_var,
+        ).pack(anchor="w", padx=8, pady=(0, 6))
+
+        frame = ttk.LabelFrame(self, text="4 · Приложения после прошивки")
+        frame.pack(fill="x", **pad)
+        row = ttk.Frame(frame)
+        row.pack(fill="x", padx=8, pady=(6, 2))
+        ttk.Radiobutton(
+            row, text="В систему (/system/app)", variable=self.mode_var, value="system",
+            command=self._on_mode_change,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            row, text="Обычные (после загрузки)", variable=self.mode_var, value="regular",
+            command=self._on_mode_change,
+        ).pack(side="left", padx=(12, 0))
+        ttk.Radiobutton(
+            row, text="Не устанавливать", variable=self.mode_var, value="none",
+            command=self._on_mode_change,
+        ).pack(side="left", padx=(12, 0))
+        ttk.Label(frame, textvariable=self.mode_desc_var, style="Sub.TLabel", wraplength=620).pack(
+            anchor="w", padx=8, pady=(0, 4)
+        )
+        list_frame = ttk.Frame(frame)
+        list_frame.pack(fill="x", padx=8, pady=(0, 2))
+        self.apps_list = tk.Listbox(list_frame, height=5, exportselection=False)
+        self.apps_list.pack(side="left", fill="x", expand=True)
+        buttons = ttk.Frame(list_frame)
+        buttons.pack(side="left", padx=(8, 0), anchor="n")
+        ttk.Button(buttons, text="Добавить APK…", command=self._add_apk).pack(fill="x")
+        ttk.Button(buttons, text="Добавить папку…", command=self._add_folder).pack(fill="x", pady=(4, 0))
+        ttk.Button(buttons, text="Убрать выбранное", command=self._remove_selected).pack(fill="x", pady=(4, 0))
+        ttk.Button(buttons, text="Очистить", command=self._clear_apps).pack(fill="x", pady=(4, 0))
+        ttk.Label(frame, textvariable=self.apps_count_var, style="Sub.TLabel").pack(
+            anchor="w", padx=8, pady=(0, 6)
+        )
+
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=10, pady=(8, 10))
+        self.start_button = ttk.Button(row, text="Прошить GSI и установить приложения", command=self._start)
+        self.start_button.pack(side="left")
+        ttk.Button(row, text="Закрыть", command=self.destroy).pack(side="right")
+
+    # ------------------------------------------------------------------
+    def _poll(self) -> None:
+        if self._destroyed:
+            return
+        try:
+            state = "disabled" if self.parent_app.busy else "normal"
+            self.start_button.configure(state=state)
+            self.after(250, self._poll)
+        except tk.TclError:
+            self._destroyed = True
+
+    def destroy(self) -> None:  # noqa: D102 - переопределение ради флага
+        self._destroyed = True
+        super().destroy()
+
+    def _on_mode_change(self) -> None:
+        self.mode_desc_var.set(self.MODE_DESCRIPTIONS.get(self.mode_var.get(), ""))
+
+    def _pick_image(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Выберите образ GSI (system.img)",
+            filetypes=[("Образы системы", "*.img"), ("Все файлы", "*.*")],
+            parent=self,
+        )
+        if path:
+            self.image_var.set(path)
+
+    def _pick_vbmeta(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Выберите vbmeta-disabled.img",
+            filetypes=[("Образы vbmeta", "*.img"), ("Все файлы", "*.*")],
+            parent=self,
+        )
+        if path:
+            self.vbmeta_var.set(path)
+
+    def _add_apk(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Выберите APK приложения",
+            filetypes=[("Приложения Android", "*.apk"), ("Все файлы", "*.*")],
+            parent=self,
+        )
+        if paths:
+            self._extend_apps(paths)
+
+    def _add_folder(self) -> None:
+        directory = filedialog.askdirectory(title="Папка с APK приложениями", parent=self)
+        if not directory:
+            return
+        try:
+            found = collect_apk_files([directory])
+        except DeviceError as exc:
+            messagebox.showwarning("Нет приложений", str(exc), parent=self)
+            return
+        self._extend_apps([str(p) for p in found])
+
+    def _extend_apps(self, paths) -> None:
+        known = {str(p.resolve()) for p in self.apps}
+        for raw in paths:
+            path = Path(raw)
+            key = str(path.resolve())
+            if key not in known and path.is_file():
+                self.apps.append(path)
+                known.add(key)
+        self._refresh_apps()
+
+    def _remove_selected(self) -> None:
+        for index in sorted(self.apps_list.curselection(), reverse=True):
+            del self.apps[index]
+        self._refresh_apps()
+
+    def _clear_apps(self) -> None:
+        self.apps = []
+        self._refresh_apps()
+
+    def _refresh_apps(self) -> None:
+        self.apps_list.delete(0, "end")
+        for apk in self.apps:
+            try:
+                size = format_bytes(apk.stat().st_size)
+            except OSError:
+                size = "?"
+            self.apps_list.insert("end", f"{apk.name}  ({size})")
+        if self.apps:
+            self.apps_count_var.set(f"Выбрано приложений: {len(self.apps)}")
+        else:
+            self.apps_count_var.set("Приложений не выбрано")
+
+    # ------------------------------------------------------------------
+    def _start(self) -> None:
+        if self.parent_app.busy:
+            return
+        image_text = self.image_var.get().strip()
+        if not image_text:
+            messagebox.showwarning("Нет образа", "Сначала выберите образ GSI (system.img).", parent=self)
+            return
+        try:
+            image = validate_gsi_image(Path(image_text))
+        except DeviceError as exc:
+            messagebox.showerror("Образ не подходит", str(exc), parent=self)
+            return
+
+        vbmeta_text = self.vbmeta_var.get().strip()
+        vbmeta = Path(vbmeta_text) if vbmeta_text else None
+        if vbmeta is not None and not vbmeta.is_file():
+            messagebox.showerror("vbmeta", f"Файл vbmeta не найден:\n{vbmeta}", parent=self)
+            return
+
+        slot_value = self.slot_var.get()
+        slot = None if slot_value == "auto" else slot_value
+        apps = tuple(self.apps)
+        mode = self.mode_var.get()
+        wipe = bool(self.wipe_var.get())
+
+        mode_text = {
+            "system": "в /system/app через TWRP (предустановленные)",
+            "regular": "обычной установкой после загрузки (adb install)",
+            "none": "устанавливаться не будут",
+        }[mode]
+        summary = (
+            f"Образ GSI: {image} ({format_bytes(image.stat().st_size)})\n"
+            f"vbmeta: {vbmeta if vbmeta else 'не выбран (проверка AVB не отключается)'}\n"
+            f"Слот: {'авто (текущий активный)' if slot is None else slot}\n"
+            f"Приложения ({len(apps)} шт.): {mode_text}\n"
+            f"Стереть userdata: {'да' if wipe else 'нет'}\n\n"
+            "GSI запишется в логический раздел system внутри super через "
+            "fastbootd. Стоковая система в другом слоте не пострадает, но "
+            "текущий слот будет перезаписан.\n"
+            "Продолжить?"
+        )
+        if not messagebox.askyesno("Прошивка GSI", summary, icon="warning", parent=self):
+            self.parent_app.log("[i] Прошивка GSI отменена.")
+            return
+
+        options = GsiOptions(
+            image=image,
+            vbmeta=vbmeta,
+            slot=slot,
+            apps=apps,
+            apps_mode=mode,
+            wipe_data=wipe,
+            serial=None,
+        )
+
+        def job():
+            tools = find_tools()
+            return GsiInstaller(
+                tools, options, log=self.parent_app.log, progress=self.parent_app.progress_cb
+            ).run()
+
+        def done(result) -> None:
+            messagebox.showinfo("GSI прошит", result.summary(), parent=self)
+            self.parent_app.log(f"[ok] {result.summary()}")
+
+        self.parent_app._spawn(job, done)

@@ -78,6 +78,10 @@ Linux: чтобы `adb` видел телефон без `sudo`, добавьт�
 
 Кнопки **«Только бэкап»** и **«Вернуть сток»** делают соответствующие операции отдельно.
 
+Кнопка **«Прошить GSI…»** открывает отдельное окно прошивки GSI (Generic System Image)
+с автоматической установкой выбранных приложений после прошивки — см. раздел
+«Прошивка GSI и установка приложений» ниже.
+
 ---
 
 ## Командный режим (CLI)
@@ -107,6 +111,11 @@ twrp-installer restore --backup-dir ./TWRP-Installer-Backups/20261227-181500
 
 # Показать команды, ничего не меняя
 twrp-installer install --download --dry-run -y
+
+# Прошить GSI и установить приложения (подробно — раздел «Прошивка GSI» ниже)
+twrp-installer gsi --image system.img --vbmeta vbmeta-disabled.img -y
+twrp-installer gsi --image system.img --app myapp.apk --app ./apps/ -y
+twrp-installer gsi --image system.img --app myapp.apk --apps-mode regular --wipe-data -y
 
 # Скачать официальные platform-tools, если их нет
 twrp-installer doctor --install-tools
@@ -150,6 +159,85 @@ twrp-installer doctor --install-tools
 
 Возврат на сток: `twrp-installer restore` прошивает `boot_<исходный слот>` и
 `vbmeta_<исходный слот>` из бэкапа, включает исходный слот и перезагружает телефон.
+
+---
+
+## Прошивка GSI и установка приложений
+
+GSI (Generic System Image) — готовый образ системного раздела от Google/прошивочных
+сообществ (LineageOS GSI, crDroid и т.п.). На KG5/KG5m `system` — **логический**
+раздел внутри `super` (dynamic partitions), поэтому GSI нельзя прошивать как
+«весь super»: образ пишется в логический `system_<слот>` из режима **fastbootd**
+(`fastboot reboot fastboot`), а метаданные `super` и остальные логические разделы
+при этом не трогаются. Стоковая система в другом слоте остаётся рабочей.
+
+> Для этого устройства (VNDK 30, MT6761) берите GSI от **Android 11**
+> («a-only»/«arm64v8a» по описанию сборки). GSI от более новых Android на VNDK 30
+> обычно не загружаются.
+
+### Как прошить (GUI)
+
+1. Подключите телефон в fastboot (кнопка GSI активна, когда найдены fastboot и adb).
+2. Нажмите **«Прошить GSI…»** — откроется отдельное окно из четырёх шагов:
+   1. **Образ GSI** — `system.img` (sparse или ext4; приложение само отклонит
+      boot-образ, мусор и слишком маленький файл);
+   2. **vbmeta** — необязательно, но рекомендуется `vbmeta-disabled.img` из релиза:
+      он прошьётся с отключённой проверкой AVB, без чего GSI часто не загружается;
+   3. **Слот и очистка** — «авто (текущий активный)» или явно `a`/`b`; галочка
+      «стереть userdata», если GSI не загружается со старыми данными (полный сброс!);
+   4. **Приложения** — список APK (можно добавлять файлы по одному или целую папку)
+      и режим установки (см. ниже).
+3. Нажмите **«Прошить GSI и установить приложения»** и подтвердите сводку.
+
+### Режимы установки приложений
+
+| Режим | Что происходит |
+| --- | --- |
+| **В систему (/system/app)** — по умолчанию | после прошивки приложение переключает активный слот на TWRP, монтирует только что прошитый `system_<слот>` и копирует каждый APK в `/system/app/<имя приложения>/<имя>.apk` с правами 755/644. Приложения становятся предустановленными системными — видны сразу после первого запуска GSI, без ручной установки |
+| **Обычные (после загрузки)** | телефон перезагружается в GSI, ждёт `adb device` и ставит приложения обычным `adb install -r` — как из проводника; приложение можно потом удалить из настроек |
+| **Не устанавливать** | прошивается только сам GSI |
+
+Если приложений в списке нет, режим игнорируется и ставится только GSI.
+
+### Как прошить (CLI)
+
+```bash
+# Только GSI (в текущий активный слот), без vbmeta
+twrp-installer gsi --image system.img -y
+
+# GSI + vbmeta с отключённой проверкой AVB
+twrp-installer gsi --image system.img --vbmeta vbmeta-disabled.img -y
+
+# GSI и приложения в /system/app (файл и папка можно смешивать, --app повторяется)
+twrp-installer gsi --image system.img --app chat.apk --app ./apps/ -y
+
+# Приложения обычной установкой после загрузки + очистка userdata
+twrp-installer gsi --image system.img --app chat.apk --apps-mode regular --wipe-data -y
+
+# Явный слот и «посмотреть, что будет», ничего не меняя
+twrp-installer gsi --image system.img --slot b --dry-run -y
+```
+
+Флаги: `--slot auto|a|b` (по умолчанию `auto` — текущий активный),
+`--apps-mode system|regular`, `--wipe-data` (`fastboot -w` после прошивки),
+`--timeout` — сколько секунд ждать устройство на каждом переходе
+(по умолчанию 180).
+
+### Что происходит по шагам
+
+1. Проверяется, что файл похож на system image (sparse или ext4, не boot.img).
+2. Телефон переводится в **fastbootd** (`fastboot reboot fastboot`), если ещё не там,
+   и проверяется, что `system` действительно логический раздел.
+3. `fastboot flash system system.img` в выбранный слот.
+4. Если указан vbmeta — `fastboot --disable-verity --disable-verification flash vbmeta_<слот> …`.
+5. Если включена очистка — `fastboot -w`.
+6. Приложения устанавливаются выбранным способом (см. таблицу выше), телефон
+   перезагружается в прошитую систему.
+
+> Перед заменой системы в слоте полезно сделать в TWRP бэкап раздела System Image
+> (Backup → System Image) — тогда стоковую систему можно вернуть из TWRP,
+> не перепрошивая всю прошивку. Бэкапы boot/vbmeta в `~/TWRP-Installer-Backups`
+> к system отношения не имеют: они нужны для возврата загрузчика, а не системы.
 
 ---
 
@@ -236,9 +324,10 @@ installer/
   launcher.py              # точка входа для PyInstaller
   twrpinstaller/
     app.py                 # GUI по умолчанию, CLI при аргументах
-    cli.py                 # команды install/restore/backup/doctor/download
-    gui.py                 # Tkinter-интерфейс
+    cli.py                 # команды install/restore/backup/doctor/download/gsi
+    gui.py                 # Tkinter-интерфейс (+ окно прошивки GSI)
     installer.py           # сценарии установки и восстановления
+    gsi.py                 # прошивка GSI в логический system + установка приложений
     backup.py              # бэкап разделов, state.json, проверка сумм
     device.py              # adb/fastboot: getvar, fetch, flash, слоты
     download.py            # GitHub Releases → boot.img/vbmeta
